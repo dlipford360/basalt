@@ -31,9 +31,11 @@
 namespace basalt::models::museglimmer {
 
 struct DraftLayer {
-    Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released
+    Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released (on the drafter's card)
+    Mat k_main, v_main;                                  ///< the commit's copies of k and v on the main card (its kernels read only local addresses)
     const uint16_t *conv_a = nullptr, *conv_f = nullptr;  ///< BF16 [4 E / group][E]: the convolutions' kernel projections
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
+    const float* k_norm_main = nullptr;                  ///< the commit's copy of k_norm on the main card (same reason)
     const float *base_a = nullptr, *base_f = nullptr;     ///< the convolutions' base kernels [2][2][E]
 };
 
@@ -52,6 +54,10 @@ inline int64_t draft_ring_cells(const DraftGeometry& d) { return (int64_t) d.win
 /// One session's rings, in bytes (fp16 keys and values of every drafter layer).
 inline uint64_t draft_ring_bytes(const DraftGeometry& d) {
     return (uint64_t) d.layers * 2 * draft_ring_cells(d) * d.n_kv * d.hd * 2;
+}
+/// One ring's bytes (a layer's keys or values), padded to 256: rings sit side by side at this stride.
+inline uint64_t draft_ring_stride(const DraftGeometry& d) {
+    return ((uint64_t) draft_ring_cells(d) * d.n_kv * d.hd * 2 + 255) & ~(uint64_t) 255;
 }
 
 /// The drafter's scratch beside a forward's (Shared's, R rows): the taps' sum and a block's buffers.
@@ -135,10 +141,11 @@ struct DraftOps {
     float* xn;                  // the normed fp32 rows (the convolutions read them)
     const kernels::wgemm::Workspace& ws;
     cudaStream_t s;
+    bool commit = false;   ///< a commit (main card) rather than a block: its k_norm reads the main card's copy
 
     spec::dflash2::LayerVecs layer(int l) const {
         const DraftLayer& L = w.layers[(size_t) l];
-        return {L.attn_norm, L.ffn_norm, L.q_norm, L.k_norm, L.base_a, L.base_f};
+        return {L.attn_norm, L.ffn_norm, L.q_norm, commit && L.k_norm_main ? L.k_norm_main : L.k_norm, L.base_a, L.base_f};
     }
     int ff() const { return w.g.n_ff; }
     const void* norm(spec::dflash2::Kind, int, const float* x, const float* nw, int R) {
@@ -192,11 +199,13 @@ struct DraftOps {
     }
     void kv(int l, const void* a, float* k, float* v, int n) {
         const DraftLayer& L = w.layers[(size_t) l];
+        const Mat& km = L.k_main.w ? L.k_main : L.k;
+        const Mat& vm = L.v_main.w ? L.v_main : L.v;
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
-        c.m[0] = mat(L.k, k, L.k.rows);
-        c.m[1] = mat(L.v, v, L.v.rows);
+        c.m[0] = mat(km, k, km.rows);
+        c.m[1] = mat(vm, v, vm.rows);
         c.n = 2;
         run(c, a, n);
     }

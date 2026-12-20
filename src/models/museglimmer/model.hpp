@@ -82,6 +82,11 @@ public:
     const model::LoadRequest& flags() const { return flags_; }
     /// The pack holds a drafter (its dflash.* tensors) and it is loaded (drafter.hpp; --spec 2 or more).
     bool has_drafter() const { return draft_ != nullptr; }
+    /// The CUDA device the drafter's weights live on (-1: the main card, device()). With --gpu-mode peer and a
+    /// second card, or --diag-drafter-gpu naming one, the draft block runs on that card; the taps, context and
+    /// head stay on the main card.
+    int drafter_device() const { return draft_device_; }
+    bool drafter_peer() const { return draft_device_ >= 0 && draft_device_ != device_; }
     const DraftWeights& drafter() const { return *draft_; }
     /// What the sessions share (session_internal.hpp's Shared): made by the first, gone with the last.
     std::weak_ptr<void>& shared() { return shared_; }
@@ -142,6 +147,7 @@ private:
     std::vector<uint64_t> layer_bytes_;
     KvType kv_ = KvType::F16;
     int device_ = 0, fd_ = -1;
+    int draft_device_ = -1;          ///< the drafter's card (-1: the main card)
     int64_t ctx_ = kDefaultContext;
     std::weak_ptr<void> shared_;
     int64_t kv_floor_ = 0;
@@ -194,7 +200,7 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
 /// buffers (session.cpp).
 uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false);
 /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
-uint64_t drafter_card_bytes(const Pack& pack);
+uint64_t drafter_card_bytes(const Pack& pack, bool layers_only = false);
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets).
 void window_workspace(const Geometry& g, size_t& partial, size_t& tickets);
 

@@ -132,6 +132,17 @@ void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N
     check("f32_rows_dot");
 }
 
+namespace {
+// the K slices of gdn_gating_proj_kernel on the current card: a cluster's blocks on sm_90 and up, one block below
+int gdn_slices() {
+    int dev = 0, major = 0;
+    return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                   major >= 9
+               ? GP_S
+               : 1;
+}
+}  // namespace
+
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
@@ -139,7 +150,7 @@ void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, cons
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
     }
-    const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S);
+    const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, (unsigned) gdn_slices());
     if (HV == 32) gdn_gating_proj_kernel<float, 32><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
     else gdn_gating_proj_kernel<float, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
     check("gdn_gating_proj");
@@ -151,7 +162,7 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
     }
-    const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S);
+    const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, (unsigned) gdn_slices());
     const auto* xb = reinterpret_cast<const __nv_bfloat16*>(x);
     if (HV == 32) gdn_gating_proj_kernel<__nv_bfloat16, 32><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
     else gdn_gating_proj_kernel<__nv_bfloat16, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);

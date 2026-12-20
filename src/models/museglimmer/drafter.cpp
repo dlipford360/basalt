@@ -27,6 +27,7 @@ void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, voi
 void commit_rows(const DraftWeights& w, const Geometry& g, DraftState& ds, const float* dacc, int n, int64_t pos, void* act, float* k,
                  float* v, const int32_t* cpos, const wg::Workspace& ws, cudaStream_t s) {
     DraftOps ops{w, g, act, nullptr, ws, s};
+    ops.commit = true;
     wg::norm_pack(dacc, w.hidden_norm, w.g.eps, g.n_embd, n, act, nullptr, s);
     spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), act, k, v, cpos, n, ds.dk.data(), ds.dv.data(), pos, ds.cells, s);
     note_commit(ds, pos, n);
@@ -76,11 +77,12 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
         cudaStream_t s;
         spec::dflash2::LayerVecs layer(int l) const {
             const DraftLayer& L = w.layers[(size_t) l];
-            return {L.attn_norm, L.ffn_norm, L.q_norm, L.k_norm, L.base_a, L.base_f};
+            return {L.attn_norm, L.ffn_norm, L.q_norm, L.k_norm_main ? L.k_norm_main : L.k_norm, L.base_a, L.base_f};
         }
         void kv(int l, const void* a, float* k, float* v, int n) {
-            p.product(w.layers[(size_t) l].k, k, kd, a, n, s);
-            p.product(w.layers[(size_t) l].v, v, kd, a, n, s);
+            const DraftLayer& L = w.layers[(size_t) l];
+            p.product(L.k_main.w ? L.k_main : L.k, k, kd, a, n, s);
+            p.product(L.v_main.w ? L.v_main : L.v, v, kd, a, n, s);
         }
     };
     const int64_t kd = (int64_t) w.g.n_kv * w.g.hd;

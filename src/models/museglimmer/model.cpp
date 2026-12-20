@@ -9,6 +9,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -67,15 +68,14 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
 
 namespace {
 uint64_t logits_bytes(const Geometry& g) { return (uint64_t) kRows * g.n_vocab * 4 + 1024; }
-uint64_t ring_stride(const DraftGeometry& d) { return ((uint64_t) draft_ring_cells(d) * d.n_kv * d.hd * 2 + 255) & ~(uint64_t) 255; }
 }  // namespace
 
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter) {
-    return logits_bytes(g) + (drafter && g.draft.layers > 0 ? 2 * (uint64_t) g.draft.layers * ring_stride(g.draft) : 0);
+    return logits_bytes(g) + (drafter && g.draft.layers > 0 ? 2 * (uint64_t) g.draft.layers * draft_ring_stride(g.draft) : 0);
 }
 
 void pool_draft_rings(const Geometry& g, uint8_t* at, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv) {
-    const uint64_t st = ring_stride(g.draft);
+    const uint64_t st = draft_ring_stride(g.draft);
     uint8_t* p = at + logits_bytes(g);
     dk.assign((size_t) g.draft.layers, nullptr);
     dv.assign((size_t) g.draft.layers, nullptr);
@@ -327,7 +327,35 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     load_dev_ = device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
     load_dev_ = device_;
-    if (req.draft && g.draft.layers > 0 && !load_drafter(reads, file, err)) return fail(err);
+    // the drafter on a second card (--gpu-mode peer takes its second card; --diag-drafter-gpu names one): its
+    // weights and the draft block's scratch live there, the taps and the head stay on the main card
+    draft_device_ = -1;
+    if (req.draft && g.draft.layers > 0) {
+        int want_dev = req.drafter_device;
+        if (want_dev < 0 && req.gpus.mode == program::GpuMode::Peer && req.gpus.cards.size() >= 2)
+            want_dev = req.gpus.cards[1].device;
+        if (want_dev >= 0 && want_dev != device_) {
+            bool named = want_dev == device_;
+            for (const auto& c : req.gpus.cards) named |= c.device == want_dev;
+            if (!named)
+                return fail("--diag-drafter-gpu " + std::to_string(want_dev) + " is not one of the --gpu cards");
+            size_t free_b = 0, total_b = 0;
+            {
+                const core::OnDevice on(want_dev);
+                basalt::core::gpu_mem_info(&free_b, &total_b);
+            }
+            const uint64_t need = drafter_card_bytes(pack_, true) + 256ull * kMiB;   // the layers' weights and the block's scratch
+            if (free_b < need)
+                return fail("--diag-drafter-gpu " + std::to_string(want_dev) + " needs " + std::to_string(need >> 20) +
+                            " MiB, " + std::to_string(free_b >> 20) + " MiB free");
+            int tried = 0;
+            core::enable_peer_access((int) req.gpus.cards.size(), tried);
+            draft_device_ = want_dev;
+        }
+        load_dev_ = draft_device_ >= 0 ? draft_device_ : device_;
+        if (!load_drafter(reads, file, err)) return fail(err);
+        load_dev_ = device_;
+    }
     // the window layers' rotary tables for the longest context the model takes (a global layer rotates nothing), on
     // every card
     {
@@ -576,7 +604,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         if (name.ends_with(".ffn_up.input_scale")) continue;   // the prompt path reads gate's for both
         c.weights += core::cuda_malloc_bytes(t.bytes);
     }
-    if (req.draft) c.weights += drafter_card_bytes(pack);
+    // a peer second card takes the drafter's weights, not the main card
+    const bool draft_peer = req.draft && req.gpus.mode == program::GpuMode::Peer && req.gpus.cards.size() > 1 &&
+                            (req.drafter_device < 0 || req.drafter_device == req.gpus.cards[1].device);
+    if (req.draft && !draft_peer) c.weights += drafter_card_bytes(pack);
+    else if (req.draft) c.weights += drafter_card_bytes(pack) - drafter_card_bytes(pack, true);   // the taps and selector stay main
     c.weights += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
@@ -621,10 +653,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.host.available = ask.host_available;
 }
 
-uint64_t drafter_card_bytes(const Pack& pack) {
+uint64_t drafter_card_bytes(const Pack& pack, bool layers_only) {
     uint64_t n = 0;
     for (const auto& [name, t] : pack.tensors)
-        if (name.starts_with("dflash.")) n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
+        if (name.starts_with("dflash.") && (!layers_only || name.starts_with("dflash.blk.")))
+            n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
     return n;
 }
 

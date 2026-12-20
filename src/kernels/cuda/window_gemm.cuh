@@ -128,9 +128,16 @@ __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
     return h;
 }
 __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     unsigned d;
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
     return d;
+#else   // Ada and below: the packed multiply is sm_90 and up
+    const __nv_bfloat162 x = *reinterpret_cast<const __nv_bfloat162*>(&a);
+    const __nv_bfloat162 y = *reinterpret_cast<const __nv_bfloat162*>(&b);
+    const __nv_bfloat162 r = __floats2bfloat162_rn(x.x * y.x, x.y * y.y);
+    return *reinterpret_cast<const unsigned*>(&r);
+#endif
 }
 __device__ __forceinline__ uint4 ld_nc16(const void* p) {
     uint4 v;

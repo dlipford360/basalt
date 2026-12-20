@@ -7,6 +7,7 @@
 // tests/kernels/narrow_bf16_parity.cu compares the two ways on every input.
 #pragma once
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #if defined(__CUDACC_VER_MAJOR__) && \
@@ -42,8 +43,16 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
     return f16x2_bf16x2(f);
 }
 
+/// two E2M1 codes (the low nibble the lower half) as bf16x2, scalar: the packed converts are sm_90 and up
+__device__ __forceinline__ unsigned e2m1x2_bf16x2_scalar(unsigned x) {
+    static constexpr float kVals[16] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+    const __nv_bfloat162 r = __floats2bfloat162_rn(kVals[x & 15], kVals[(x >> 4) & 15]);
+    return *reinterpret_cast<const unsigned*>(&r);
+}
+
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 through f16x2
 __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     unsigned f[4];
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -57,11 +66,16 @@ __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[
         : "r"(w));
 #pragma unroll
     for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(f[i]);
+#else
+#pragma unroll
+    for (int i = 0; i < 4; ++i) h[i] = e2m1x2_bf16x2_scalar(w >> (8 * i));
+#endif
 }
 
-/// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 (exact)
+/// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 (exact). The direct converts and
+/// `mul.rn.bf16x2` are sm_90 and up, so below that the codes go through f16x2 as on CUDA 13.0 / 13.1
 __device__ __forceinline__ unsigned e4m3x2_bf16x2(unsigned x) {
-#if BASALT_CVT_BF16X2_NARROW
+#if BASALT_CVT_BF16X2_NARROW && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900)
     unsigned h;
     const unsigned short v = (unsigned short) x;
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"(v));
@@ -74,7 +88,7 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2(unsigned x) {
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 times the bf16x2 scale sc (exact:
 /// a code times a UE4M3 scale has at most five significant bits)
 __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, unsigned (&h)[4]) {
-#if BASALT_CVT_BF16X2_NARROW
+#if BASALT_CVT_BF16X2_NARROW && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900)
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         ".reg .b32 t0, t1, t2, t3;\n"
@@ -94,7 +108,12 @@ __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, un
     unsigned t[4];
     e2m1x8_bf16x2_via_f16(w, t);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(h[i]) : "r"(t[i]), "r"(sc));
+    for (int i = 0; i < 4; ++i) {
+        const __nv_bfloat162 x = *reinterpret_cast<const __nv_bfloat162*>(&t[i]);
+        const __nv_bfloat162 y = *reinterpret_cast<const __nv_bfloat162*>(&sc);
+        const __nv_bfloat162 r = __floats2bfloat162_rn(x.x * y.x, x.y * y.y);
+        h[i] = *reinterpret_cast<const unsigned*>(&r);
+    }
 #endif
 }
 

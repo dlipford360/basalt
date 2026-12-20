@@ -57,7 +57,7 @@ const uint16_t* MuseGlimmerModel::bf16_as_stored(const std::string& name, int64_
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;
-    it.device = device_;
+    it.device = load_dev_;
     reads.add(it);
     weight_bytes_ += t->bytes;
     return static_cast<const uint16_t*>(p);
@@ -70,6 +70,9 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
     w->g = d;
     const uint64_t before = weight_bytes_;
     const int64_t E = g.n_embd, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd, dyn = 4 * E / d.conv_group;
+    // the taps' fc and the head's norms and selector stay on the main card (its wide kernels take only local addresses);
+    // only the draft block's layers go to the drafter's card
+    load_dev_ = device_;
     for (int j = 0; j < kTaps; ++j)
         if (!mat("dflash.fc." + std::to_string(j), E, E, reads, file, w->fc[j], err)) return false;
     if (!(w->hidden_norm = f32_of_bf16("dflash.hidden_norm.weight", E, err)) || !(w->norm = f32_of_bf16("dflash.norm.weight", E, err)) ||
@@ -77,7 +80,11 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
         !(w->pred = bf16_as_stored("dflash.selector.pred", g.n_vocab, d.rank, reads, file, err)) ||
         !(w->succ = bf16_as_stored("dflash.selector.succ", g.n_vocab, d.rank, reads, file, err)))
         return false;
+    load_dev_ = draft_device_ >= 0 ? draft_device_ : device_;
     w->layers.assign((size_t) d.layers, DraftLayer{});
+    // the commit runs on the main card, whose kernels take only local addresses (this pair has no peer mapping), so
+    // its k and v live there too; the block's qkv keeps the drafter card's copies
+    const bool k_main = draft_device_ >= 0 && draft_device_ != device_;
     for (int l = 0; l < d.layers; ++l) {
         DraftLayer& L = w->layers[(size_t) l];
         const std::string b = "dflash.blk." + std::to_string(l) + ".";
@@ -93,9 +100,19 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
             !(L.base_a = f32_of_bf16(b + "attn_conv.base", 4 * E, err)) || !(L.base_f = f32_of_bf16(b + "ffn_conv.base", 4 * E, err)))
             return false;
     }
+    if (k_main) {
+        load_dev_ = device_;
+        for (int l = 0; l < d.layers; ++l) {
+            DraftLayer& L = w->layers[(size_t) l];
+            const std::string b = "dflash.blk." + std::to_string(l) + ".";
+            if (!mat(b + "attn_k", kd, E, reads, file, L.k_main, err) || !mat(b + "attn_v", kd, E, reads, file, L.v_main, err) ||
+                !(L.k_norm_main = f32_of_bf16(b + "attn_k_norm.weight", d.hd, err)))
+                return false;
+        }
+    }
     w->bytes = weight_bytes_ - before;
-    basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB on the card as the release stores it",
-                      d.layers, d.block, (double) w->bytes / (double) (1ull << 30));
+    basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB as the release stores it (the draft layers on device %d, the taps, selector and commit's k/v on the main card)",
+                      d.layers, d.block, (double) w->bytes / (double) (1ull << 30), draft_device_ >= 0 ? draft_device_ : device_);
     draft_ = std::move(w);
     return true;
 }

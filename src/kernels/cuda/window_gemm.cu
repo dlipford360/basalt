@@ -7,6 +7,8 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include <algorithm>
@@ -472,9 +474,23 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * p.tiles > ws.tickets_n))
         refuse("workspace too small", c);
     const int nt = T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1;   // 8-column tiles; a row's sums are the same in any
-    // an NVFP4 window runs the wide blocks over the plan's slices (the same sums), its tiles their rows'
-    const bool wide = c.fmt == Format::Nvfp4;
-    const Kernel& k = !wide ? kernel_for(c, nt) : c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt) : detail::nvfp4_wide(nt);
+    // an NVFP4 window runs the wide blocks over the plan's slices (the same sums), its tiles their rows': the TMA
+    // wide blocks on a Blackwell card, the plain-load wide blocks on an older card (Ada), both taking only local
+    // addresses, so a matrix on a peer card runs the cp.async kernel instead
+    int dev = 0, major = 0;
+    if (c.fmt == Format::Nvfp4 && cudaGetDevice(&dev) == cudaSuccess)
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    bool local = true;
+    for (int i = 0; i < c.n && local; ++i) {
+        cudaPointerAttributes attr;
+        local = cudaPointerGetAttributes(&attr, c.m[i].w) == cudaSuccess && attr.device == dev;
+    }
+    const bool wide = c.fmt == Format::Nvfp4 && local;
+    const bool ada_wide = wide && major < 12;
+    const Kernel& k = !wide ? kernel_for(c, nt)
+                            : c.epi == Epilogue::SwiGLU
+                                  ? (ada_wide ? detail::nvfp4_swiglu_wide_ada(nt) : detail::nvfp4_swiglu_wide(nt))
+                                  : (ada_wide ? detail::nvfp4_wide_ada(nt) : detail::nvfp4_wide(nt));
     const int64_t R = resident(k);   // (also its smem allowance)
     int tiles = p.tiles, grid = p.grid;
     if (wide) {

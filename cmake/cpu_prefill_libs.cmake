@@ -232,8 +232,13 @@ if(BUILD_TESTING)
 endif()
 # a decode window's products against FP8 and NVFP4 matrices (the NVFP4 codes convert with sm_120a instructions)
 add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu
-                               src/kernels/cuda/window_gemm_nvfp4.cu)
+                               src/kernels/cuda/window_gemm_nvfp4.cu src/kernels/cuda/window_gemm_nvfp4_wide.cu)
 set_target_properties(window_gemm PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+# the cp.async kernels (not the TMA wide ones) also for a peer card, so a drafter can run on Ada
+if(BASALT_PEER_ARCH_FLAGS)
+  set_source_files_properties(src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu
+                             src/kernels/cuda/window_gemm_nvfp4.cu PROPERTIES COMPILE_OPTIONS "${BASALT_PEER_ARCH_FLAGS}")
+endif()
 target_include_directories(window_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(window_gemm PUBLIC core ${_gpu_runtime_target})
 add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu src/prefill/fp4_dense.cu)

@@ -71,6 +71,17 @@ struct Shared {
     model::BatchShared batch;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
+    // [peer drafter] the draft block's scratch on the drafter's card; the sessions' rings stay in the main card's
+    // fixed region and are staged into `peer_dk`/`peer_dv` around the block (no peer mapping: kernels take only
+    // local addresses); the head and the selector still run on the main card's `draft`
+    DraftScratch draft_peer;
+    wg::Workspace ws_peer;
+    std::vector<std::vector<uint16_t*>> peer_dk, peer_dv;   ///< [segment slot][layer] staged ring copies on the drafter's card
+    uint64_t peer_ring_stride = 0;                           ///< bytes per staged ring (a layer's keys or values)
+    cudaStream_t draft_stream = nullptr;
+    cudaEvent_t draft_go = nullptr, draft_done_peer = nullptr;           // the main card's pass, and its end on the peer
+    std::vector<void*> peer_bufs;
+    int draft_dev = -1;
     PromptPath prompt;
     std::unique_ptr<Shared> side;
     std::unique_ptr<SplitShared> split;                                  // [split] the later cards' (split_run.hpp)

@@ -8,6 +8,13 @@ namespace basalt::models::museglimmer {
 Shared::~Shared() {
     if (draft_done) cudaEventDestroy(draft_done);
     for (void* p : bufs) cudaFree(p);
+    if (draft_dev >= 0) {
+        const core::OnDevice on(draft_dev);
+        if (draft_stream) cudaStreamDestroy(draft_stream);
+        if (draft_go) cudaEventDestroy(draft_go);
+        if (draft_done_peer) cudaEventDestroy(draft_done_peer);
+        for (void* p : peer_bufs) cudaFree(p);
+    }
 }
 
 namespace {
@@ -118,6 +125,61 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         return false;
     }
     if (!main) return true;
+    if (m.drafter_peer()) {   // the draft block's scratch on the drafter's card (batch_draft.cpp)
+        draft_dev = m.drafter_device();
+        // draft_go is recorded on the main card's stream, so it belongs to the main device's context (an event made
+        // on the drafter's card records with an invalid resource handle on the main stream)
+        if (cudaEventCreateWithFlags(&draft_go, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            err = "out of device memory for the drafter's scratch on device " + std::to_string(draft_dev);
+            return false;
+        }
+        const core::OnDevice on(draft_dev);
+        bool pok = true;
+        auto pa = [&](size_t bytes) -> void* {
+            void* p = nullptr;
+            if (!pok || cudaMalloc(&p, std::max<size_t>(bytes, 256)) != cudaSuccess) {
+                pok = false;
+                return nullptr;
+            }
+            peer_bufs.push_back(p);
+            return p;
+        };
+        lay_draft(draft_peer, m.geo(), R, pa);
+        window_workspace(m.geo(), ws_peer.partial_floats, ws_peer.tickets_n);   // sized for this card
+        const int64_t groups = (R + wg::kRows - 1) / wg::kRows;
+        ws_peer.partial_floats *= (size_t) groups;
+        ws_peer.tickets_n *= (size_t) groups;
+        if (ws_peer.tickets_n) {
+            ws_peer.partial = (float*) pa(ws_peer.partial_floats * 4);
+            ws_peer.tickets = (int32_t*) pa(ws_peer.tickets_n * 4);
+            if (pok && ws_peer.tickets && cudaMemset(ws_peer.tickets, 0, ws_peer.tickets_n * 4) != cudaSuccess) pok = false;
+        }
+        // staged ring copies, one set per segment a draft pass can hold (draft_blocks' `per`), on the drafter's card
+        if (m.has_drafter() && m.geo().draft.layers > 0) {
+            peer_ring_stride = draft_ring_stride(m.geo().draft);
+            const int seg_max = std::max(1, std::min((int) (R / m.geo().draft.block), bk::kWindowSegsMax));
+            peer_dk.assign((size_t) seg_max, {});
+            peer_dv.assign((size_t) seg_max, {});
+            for (int k = 0; k < seg_max && pok; ++k) {
+                uint8_t* base = (uint8_t*) pa(2 * (uint64_t) m.geo().draft.layers * peer_ring_stride);
+                if (!base) break;
+                peer_dk[(size_t) k].reserve((size_t) m.geo().draft.layers);
+                peer_dv[(size_t) k].reserve((size_t) m.geo().draft.layers);
+                for (int l = 0; l < m.geo().draft.layers; ++l) {
+                    peer_dk[(size_t) k].push_back((uint16_t*) (base + 2 * (uint64_t) l * peer_ring_stride));
+                    peer_dv[(size_t) k].push_back((uint16_t*) (base + (2 * (uint64_t) l + 1) * peer_ring_stride));
+                }
+            }
+        }
+        if (pok && cudaStreamCreateWithFlags(&draft_stream, cudaStreamNonBlocking) != cudaSuccess) pok = false;
+        if (pok && cudaEventCreateWithFlags(&draft_done_peer, cudaEventDisableTiming) != cudaSuccess) pok = false;
+        if (!pok) {
+            cudaGetLastError();
+            err = "out of device memory for the drafter's scratch on device " + std::to_string(draft_dev);
+            return false;
+        }
+    }
     if (!prompt.init(m, err)) return false;
     if (m.sessions() > 1) {   // a slot's short prompt chunk beside the batch windows
         side = std::make_unique<Shared>();

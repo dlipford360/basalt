@@ -81,17 +81,79 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             bk::PdlScope pdl(true, true);
             const Mat& em = m_.embedding();
             embed_rows(em.w, em.scale, em.rows, d.tok, R, E, g_.rms_eps, d.x, s, false);
-            spec::dflash2::Scratch<float> sc;
-            sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bh = d.bh, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
-            sc.battn = d.battn, sc.bao = d.bao, sc.tmp = d.tmp, sc.h = d.h, sc.bpos = d.bpos;
-            DraftOps ops{w, g_, d.act, d.xn, sh.ws, s};
-            spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
-            // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
-            const float* rows = d.x + E;
-            if (S > 1) {
+            // the draft block's rows: on the main card, or on the drafter's card (the embeddings, the draft hidden
+            // rows and staged ring copies crossing the link; the head below stays main)
+            const float* rows;
+            if (m_.drafter_peer()) {
+                DraftScratch& pd = sh.draft_peer;
+                const bool staged = sh.peer_ring_stride && sh.peer_dk.size() >= (size_t) S;
+                spec::dflash2::Seg peer_seg[kernels::kWindowSegsMax];
+                if (staged)
+                    for (int k = 0; k < S; ++k) {
+                        peer_seg[k] = seg[k];
+                        peer_seg[k].dk = sh.peer_dk[(size_t) k].data();
+                        peer_seg[k].dv = sh.peer_dv[(size_t) k].data();
+                    }
+                cudaEventRecord(sh.draft_go, s);
+                {
+                    const core::OnDevice on(m_.drafter_device());
+                    cudaStreamWaitEvent(sh.draft_stream, sh.draft_go, 0);
+                    cudaMemcpyPeerAsync(pd.x, m_.drafter_device(), d.x, m_.device(), (size_t) R * E * 4, sh.draft_stream);
+                    cudaMemcpyPeerAsync(pd.bpos, m_.drafter_device(), d.bpos, m_.device(), (size_t) R * 3 * 4, sh.draft_stream);
+                    if (staged)   // the block reads (and writes its own cells into) the staged rings, not the main card's
+                        for (int k = 0; k < S; ++k) {
+                            DraftState& ds = *ss[act[a0 + (size_t) k]]->ds_;
+                            for (int l = 0; l < dg.layers; ++l) {
+                                cudaMemcpyPeerAsync(sh.peer_dk[(size_t) k][(size_t) l], m_.drafter_device(), ds.dk[(size_t) l],
+                                                    m_.device(), sh.peer_ring_stride, sh.draft_stream);
+                                cudaMemcpyPeerAsync(sh.peer_dv[(size_t) k][(size_t) l], m_.drafter_device(), ds.dv[(size_t) l],
+                                                    m_.device(), sh.peer_ring_stride, sh.draft_stream);
+                            }
+                        }
+                }
+                {
+                    const core::OnDevice on(m_.drafter_device());
+                    spec::dflash2::Scratch<float> sc;
+                    sc.x = pd.x, sc.xn = pd.xn, sc.dyn = pd.dyn, sc.bh = pd.bh, sc.bq = pd.bq, sc.bk = pd.bk, sc.bv = pd.bv,
+                        sc.bqo = pd.bqo;
+                    sc.battn = pd.battn, sc.bao = pd.bao, sc.tmp = pd.tmp, sc.h = pd.h, sc.bpos = pd.bpos;
+                    DraftOps ops{w, g_, pd.act, pd.xn, sh.ws_peer, sh.draft_stream};
+                    spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, staged ? peer_seg : seg, S, r0, R,
+                                                pd.att_cells, sh.draft_stream);
+                }
+                {
+                    const core::OnDevice on(m_.drafter_device());
+                    cudaEventRecord(sh.draft_done_peer, sh.draft_stream);
+                }
+                cudaStreamWaitEvent(s, sh.draft_done_peer, 0);
+                if (staged)   // the block's own cells land back in the main rings before the next commit reads them
+                    for (int k = 0; k < S; ++k) {
+                        DraftState& ds = *ss[act[a0 + (size_t) k]]->ds_;
+                        for (int l = 0; l < dg.layers; ++l) {
+                            cudaMemcpyPeerAsync(ds.dk[(size_t) l], m_.device(), sh.peer_dk[(size_t) k][(size_t) l],
+                                                m_.drafter_device(), sh.peer_ring_stride, s);
+                            cudaMemcpyPeerAsync(ds.dv[(size_t) l], m_.device(), sh.peer_dv[(size_t) k][(size_t) l],
+                                                m_.drafter_device(), sh.peer_ring_stride, s);
+                        }
+                    }
                 for (int k = 0; k < S; ++k)
-                    cudaMemcpyAsync(d.tmp + (size_t) h0[k] * E, d.x + (size_t) (r0[k] + 1) * E, (size_t) kd[k] * E * 4, cudaMemcpyDeviceToDevice, s);
+                    cudaMemcpyPeerAsync(d.tmp + (size_t) h0[k] * E, m_.device(), pd.x + (size_t) (r0[k] + 1) * E,
+                                        m_.drafter_device(), (size_t) (h0[k + 1] - h0[k]) * E * 4, s);
                 rows = d.tmp;
+            } else {
+                spec::dflash2::Scratch<float> sc;
+                sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bh = d.bh, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
+                sc.battn = d.battn, sc.bao = d.bao, sc.tmp = d.tmp, sc.h = d.h, sc.bpos = d.bpos;
+                DraftOps ops{w, g_, d.act, d.xn, sh.ws, s};
+                spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
+                // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
+                rows = d.x + E;
+                if (S > 1) {
+                    for (int k = 0; k < S; ++k)
+                        cudaMemcpyAsync(d.tmp + (size_t) h0[k] * E, d.x + (size_t) (r0[k] + 1) * E, (size_t) kd[k] * E * 4,
+                                        cudaMemcpyDeviceToDevice, s);
+                    rows = d.tmp;
+                }
             }
             wg::norm_pack(rows, w.norm, dg.eps, E, Rh, d.act, nullptr, s);
             const Mat& hm = m_.head();
@@ -163,6 +225,7 @@ void Session::batch_commit(const model::BatchView& v) {
     const int R = v.w.rows, E = g_.n_embd;
     wg::norm_pack(d.dacc, w.hidden_norm, dg.eps, E, R, d.dact, nullptr, s);
     DraftOps ops{w, g_, d.dact, nullptr, sh_->ws, s};
+    ops.commit = true;
     const spec::dflash2::Shape sh = draft_shape(g_);
     kernels::PrepSegs ps;
     ps.n = v.n;

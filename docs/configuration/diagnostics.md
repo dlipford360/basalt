@@ -116,7 +116,7 @@ pass; the server's queue is not counted.
 | `--diag-teacher` | CLI | DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks. |
 | `--diag-tensor-link host\|p2p` | CLI, serve | With `gpu-mode tensor`: the link the two cards' all-reduces and logit hand-off use. `p2p` writes into the other card's memory (and fails if CUDA reports no peer access); `host` goes through pinned host memory, which every pair of cards has. For comparing the two on one box. |
 | `--diag-tier-frozen` | CLI, serve | Expert tier: no bus fetches and no promotions, so which experts run on the card never changes after load. A repeatability knob for reproducing or bisecting a run, not a way to fit more or go faster. One flag for every model. |
-| `--diag-drafter-gpu DEV` | CLI, serve | DeepSeek: the card the drafter runs on. |
+| `--diag-drafter-gpu DEV` | CLI, serve | DeepSeek and Muse Glimmer: the card the drafter runs on (a peer card, or the main card). With `gpu-mode peer`, Muse Glimmer's drafter runs on the second card unless this names another. |
 | `--force-zero-doorbell` | serve | Scheduling test on a card that cannot hold every expert. The output is wrong by design. |
 
 With `--decode-timing`, each new image encode reports its grid, row count and elapsed time.
