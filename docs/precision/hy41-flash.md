@@ -269,8 +269,10 @@ NVFP4 layers). Under `--gpu-mode peer`, `StqPeerPrefill` batches peer-resident s
 outputs through the weighted sum (staged via double-buffered pinned host memory when direct P2P is unavailable). Both primary
 and peer/split STQ FP16 expert GEMMs execute through `cublasLtMatmul` (`stq_gemm_lt.{hpp,cpp}`) with explicit zero workspace
 (`split-K = 1`, `REDUCTION_SCHEME = NONE`), matching sub-chunk slicing (`std::min(kStqChunkRows, sp->chunk_rows())`), and
-per-bucket `cublasLtMatmulAlgo_t` selected once on the primary card within a single `algoId` family and checked on both cards
-via `cublasLtMatmulAlgoCheck` (`StqPeerTuner` is disabled under `--reproducible`).
+per-bucket `cublasLtMatmulAlgo_t` selected once from both cards' heuristics within a single `algoId` family and checked on both cards
+via `cublasLtMatmulAlgoCheck` (`StqPeerTuner` is disabled under `--reproducible`). When the cards have no algorithm in
+common, each selects from its own heuristics, so rows moving between cards can have a different K-reduction order without
+changing the output distribution; `-DPEER_ADA=ON` and `-DPEER_AMPERE=ON` peer builds use that fallback.
 
 - **Paired WikiText-2 check (`hy41flash-bf16-base.kld`, 100 chunks / 25,500 predictions, `T 1`, `--kv fp16`):** on an asymmetric
   peer setup (RTX 5090 + RTX 5060 Ti, matched `4,920` primary slots and `1,025` peer experts, zero spill), moving experts

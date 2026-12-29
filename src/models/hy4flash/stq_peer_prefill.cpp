@@ -9,6 +9,7 @@
 
 #include "models/hy4flash/stq_gemm_lt.hpp"
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -202,10 +203,12 @@ struct StqPeerPrefill::Impl {
             err = "hy4flash: stq peer prefill: main and peer device are the same";
             return false;
         }
-        int peer_major = 0;
+        int peer_major = 0, peer_minor = 0;
         if (cudaDeviceGetAttribute(&peer_major, cudaDevAttrComputeCapabilityMajor, peer_device) != cudaSuccess ||
-            peer_major < 12) {
-            err = "hy4flash: stq peer prefill: peer card requires sm_120+ (hy4flash ops kernels)";
+            cudaDeviceGetAttribute(&peer_minor, cudaDevAttrComputeCapabilityMinor, peer_device) != cudaSuccess ||
+            !basalt::core::cuda_cc_peer_compiled(peer_major, peer_minor)) {
+            err = "hy4flash: stq peer prefill: peer card has no compiled peer kernels (needs -DPEER_ADA=ON or "
+                  "-DPEER_AMPERE=ON)";
             return false;
         }
         size_t free_b = 0, total_b = 0;

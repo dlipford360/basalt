@@ -260,8 +260,8 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     assign_rows(file_exps);
     if (sp) assign_rows(peer_list);
 
-    // Pin every STQ FP16 expert GEMM to a shared zero-workspace, split-K = 1 cuBLASLt algorithm selected on the main
-    // card (and checked on the peer/split card), with matching sub-chunk slicing across cards.
+    // Pin every STQ FP16 expert GEMM to a shared zero-workspace, split-K = 1 cuBLASLt algorithm where the cards share
+    // one, with matching sub-chunk slicing across cards.
     const int cur_dev = m_.card_device(card_);
     const int ref_dev = m_.card_device(0);
     const int peer_dev = sp ? sp->peer_device() : (split_ ? m_.card_device(1) : -1);
