@@ -4,6 +4,7 @@
 #include "basalt/core/on_device.hpp"
 
 #include <array>
+#include <cstdio>
 #include <map>
 #include <mutex>
 #include <tuple>
@@ -43,7 +44,7 @@ struct Shape {
     std::map<int, WidthEntry> wide_widths;
 };
 
-using ShapeKey = std::tuple<int, int, int, int>;   // (ref_device, peer_device, M, K)
+using ShapeKey = std::tuple<int, int, int>;   // (dev, M, K)
 
 std::mutex g_mu;
 std::map<int, cublasLtHandle_t> g_probe_lt;        // per-device handle used only under g_mu for heuristics/checks
@@ -91,34 +92,28 @@ bool check_algo_on_dev(int dev, cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t 
     return ok;
 }
 
-bool check_algo_both(int ref_dev, int peer_dev, cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t a,
-                     cublasLtMatrixLayout_t b, cublasLtMatrixLayout_t c, const cublasLtMatmulAlgo_t& algo) {
-    if (!check_algo_on_dev(ref_dev, op, a, b, c, algo)) return false;
-    if (peer_dev >= 0 && peer_dev != ref_dev && !check_algo_on_dev(peer_dev, op, a, b, c, algo)) return false;
-    return true;
-}
-
-bool check_algo_at_width(int ref_dev, int peer_dev, cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t a, int M, int N,
+bool check_algo_at_width(int dev, cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t a, int M, int N,
                          int K, const cublasLtMatmulAlgo_t& algo) {
     cublasLtMatrixLayout_t b = nullptr, c = nullptr;
     bool ok = cublasLtMatrixLayoutCreate(&b, CUDA_R_16F, (uint64_t) K, (uint64_t) N, K) == CUBLAS_STATUS_SUCCESS &&
               cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) M, (uint64_t) N, M) == CUBLAS_STATUS_SUCCESS &&
-              check_algo_both(ref_dev, peer_dev, op, a, b, c, algo);
+              check_algo_on_dev(dev, op, a, b, c, algo);
     if (b) cublasLtMatrixLayoutDestroy(b);
     if (c) cublasLtMatrixLayoutDestroy(c);
     return ok;
 }
 
-Shape& shape_of(int ref_dev, int peer_dev, int M, int K) {
-    const int pdev = (peer_dev >= 0 && peer_dev != ref_dev) ? peer_dev : -1;
-    Shape& s = g_shapes[{ref_dev, pdev, M, K}];
+// Each card picks its own zero-workspace algorithm from its own cuBLASLt heuristics. A Blackwell heuristic can be
+// tcgen05-only (unsupported on Ada), so forcing one shared algorithm across both cards fails when the peer is sm_89.
+Shape& shape_of(int dev, int M, int K) {
+    Shape& s = g_shapes[{dev, M, K}];
     if (s.tried) return s;
     s.tried = true;
 
-    cublasLtHandle_t ref_h = probe_lt_for(ref_dev);
-    if (!ref_h) return s;
+    cublasLtHandle_t dev_h = probe_lt_for(dev);
+    if (!dev_h) return s;
 
-    const core::OnDevice on(ref_dev);
+    const core::OnDevice on(dev);
     const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
     bool ok = cublasLtMatmulDescCreate(&s.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
               cublasLtMatmulDescSetAttribute(s.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof ta) ==
@@ -140,7 +135,7 @@ Shape& shape_of(int ref_dev, int peer_dev, int M, int K) {
     cublasLtMatmulHeuristicResult_t rs[32]{};
     int got = 0;
     if (ok)
-        ok = cublasLtMatmulAlgoGetHeuristic(ref_h, s.op, s.a, b512, c512, c512, pref, 32, rs, &got) ==
+        ok = cublasLtMatmulAlgoGetHeuristic(dev_h, s.op, s.a, b512, c512, c512, pref, 32, rs, &got) ==
              CUBLAS_STATUS_SUCCESS;
     if (pref) cublasLtMatmulPreferenceDestroy(pref);
     if (b512) cublasLtMatrixLayoutDestroy(b512);
@@ -153,7 +148,7 @@ Shape& shape_of(int ref_dev, int peer_dev, int M, int K) {
         if (!algo_is_single_pass_zero_ws(rs[i].algo, rs[i].workspaceSize, &id)) continue;
         bool valid_all = true;
         for (int pw : kProbeWidths) {
-            if (!check_algo_at_width(ref_dev, pdev, s.op, s.a, M, pw, K, rs[i].algo)) {
+            if (!check_algo_at_width(dev, s.op, s.a, M, pw, K, rs[i].algo)) {
                 valid_all = false;
                 break;
             }
@@ -176,16 +171,16 @@ size_t bucket_index(int N) {
     return kNumBuckets - 1;
 }
 
-const cublasLtMatmulAlgo_t& bucket_algo(Shape& s, size_t bi, int ref_dev, int pdev, int M, int K) {
+const cublasLtMatmulAlgo_t& bucket_algo(Shape& s, size_t bi, int dev, int M, int K) {
     BucketEntry& be = s.buckets[bi];
     if (be.tried) return be.ok ? be.algo : s.ref_algo;
     be.tried = true;
 
-    cublasLtHandle_t ref_h = probe_lt_for(ref_dev);
-    if (!ref_h) return s.ref_algo;
+    cublasLtHandle_t dev_h = probe_lt_for(dev);
+    if (!dev_h) return s.ref_algo;
 
     const int hi = kBucketHi[bi];
-    const core::OnDevice on(ref_dev);
+    const core::OnDevice on(dev);
     cublasLtMatrixLayout_t b = nullptr, c = nullptr;
     cublasLtMatmulPreference_t pref = nullptr;
     const size_t ws0 = 0;
@@ -197,7 +192,7 @@ const cublasLtMatmulAlgo_t& bucket_algo(Shape& s, size_t bi, int ref_dev, int pd
     cublasLtMatmulHeuristicResult_t rs[32]{};
     int got = 0;
     if (ok)
-        ok = cublasLtMatmulAlgoGetHeuristic(ref_h, s.op, s.a, b, c, c, pref, 32, rs, &got) == CUBLAS_STATUS_SUCCESS;
+        ok = cublasLtMatmulAlgoGetHeuristic(dev_h, s.op, s.a, b, c, c, pref, 32, rs, &got) == CUBLAS_STATUS_SUCCESS;
     if (pref) cublasLtMatmulPreferenceDestroy(pref);
     if (b) cublasLtMatrixLayoutDestroy(b);
     if (c) cublasLtMatrixLayoutDestroy(c);
@@ -207,8 +202,8 @@ const cublasLtMatmulAlgo_t& bucket_algo(Shape& s, size_t bi, int ref_dev, int pd
         int id = -1;
         if (!algo_is_single_pass_zero_ws(rs[i].algo, rs[i].workspaceSize, &id)) continue;
         if (id != s.ref_id) continue;   // stay within the reference algorithm family for cross-width bit identity
-        if (check_algo_at_width(ref_dev, pdev, s.op, s.a, M, hi, K, rs[i].algo) &&
-            check_algo_at_width(ref_dev, pdev, s.op, s.a, M, hi - 1, K, rs[i].algo)) {
+        if (check_algo_at_width(dev, s.op, s.a, M, hi, K, rs[i].algo) &&
+            check_algo_at_width(dev, s.op, s.a, M, hi - 1, K, rs[i].algo)) {
             be.algo = rs[i].algo;
             be.ok = true;
             break;
@@ -218,7 +213,7 @@ const cublasLtMatmulAlgo_t& bucket_algo(Shape& s, size_t bi, int ref_dev, int pd
     return be.ok ? be.algo : s.ref_algo;
 }
 
-WidthEntry& width_entry(Shape& s, int N, int ref_dev, int pdev, int M, int K) {
+WidthEntry& width_entry(Shape& s, int N, int dev, int M, int K) {
     WidthEntry& we = (N >= 1 && N <= kFastWidthMax) ? s.fast_widths[(size_t) N] : s.wide_widths[N];
     if (we.ready) return we;
     we.ready = true;
@@ -229,11 +224,11 @@ WidthEntry& width_entry(Shape& s, int N, int ref_dev, int pdev, int M, int K) {
         we.b = we.c = nullptr;
         return we;
     }
-    const cublasLtMatmulAlgo_t& cand = bucket_algo(s, bucket_index(N), ref_dev, pdev, M, K);
-    if (check_algo_both(ref_dev, pdev, s.op, s.a, we.b, we.c, cand)) {
+    const cublasLtMatmulAlgo_t& cand = bucket_algo(s, bucket_index(N), dev, M, K);
+    if (check_algo_on_dev(dev, s.op, s.a, we.b, we.c, cand)) {
         we.algo = cand;
         we.ok = true;
-    } else if (check_algo_both(ref_dev, pdev, s.op, s.a, we.b, we.c, s.ref_algo)) {
+    } else if (check_algo_on_dev(dev, s.op, s.a, we.b, we.c, s.ref_algo)) {
         we.algo = s.ref_algo;
         we.ok = true;
     }
@@ -245,17 +240,23 @@ WidthEntry& width_entry(Shape& s, int N, int ref_dev, int pdev, int M, int K) {
 bool stq_lt_gemm_f16(cublasLtHandle_t lt, int dev, int ref_device, int peer_device, int M, int N, int K,
                      const uint16_t* W, const uint16_t* X, float* Y, cudaStream_t stream) {
     if (!lt || M <= 0 || N <= 0 || K <= 0) return false;
-    (void) dev;
-    const int pdev = (peer_device >= 0 && peer_device != ref_device) ? peer_device : -1;
+    (void) ref_device;
+    (void) peer_device;
     cublasLtMatmulDesc_t op = nullptr;
     cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
     cublasLtMatmulAlgo_t algo{};
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        Shape& s = shape_of(ref_device, pdev, M, K);
-        if (!s.ok) return false;
-        const WidthEntry& we = width_entry(s, N, ref_device, pdev, M, K);
-        if (!we.ok) return false;
+        Shape& s = shape_of(dev, M, K);
+        if (!s.ok) {
+            std::fprintf(stderr, "stq_lt_gemm_f16: no zero-workspace algo on dev %d for M=%d K=%d\n", dev, M, K);
+            return false;
+        }
+        const WidthEntry& we = width_entry(s, N, dev, M, K);
+        if (!we.ok) {
+            std::fprintf(stderr, "stq_lt_gemm_f16: no algo on dev %d for M=%d N=%d K=%d\n", dev, M, N, K);
+            return false;
+        }
         op = s.op;
         a = s.a;
         b = we.b;
@@ -263,8 +264,11 @@ bool stq_lt_gemm_f16(cublasLtHandle_t lt, int dev, int ref_device, int peer_devi
         algo = we.algo;
     }
     const float one = 1.0f, zero = 0.0f;
-    return cublasLtMatmul(lt, op, &one, W, a, X, b, &zero, Y, c, Y, c, &algo, nullptr, 0, stream) ==
-           CUBLAS_STATUS_SUCCESS;
+    const cublasStatus_t st = cublasLtMatmul(lt, op, &one, W, a, X, b, &zero, Y, c, Y, c, &algo, nullptr, 0, stream);
+    if (st != CUBLAS_STATUS_SUCCESS)
+        std::fprintf(stderr, "stq_lt_gemm_f16: cublasLtMatmul failed on dev %d M=%d N=%d K=%d status=%d\n", dev, M, N,
+                     K, (int) st);
+    return st == CUBLAS_STATUS_SUCCESS;
 }
 
 }  // namespace basalt::models::hy4flash
