@@ -34,6 +34,15 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
     }
     sc.ex_scr = alloc(scr, ok);
     sc.ex_rows = f((int64_t) rows * kMaxUsed * g_.n_latent);
+    if (g_.adapter_rank > 0) {
+        namespace ka = basalt::kernels::adapter;
+        sc.ad_rows = (int32_t*) alloc((size_t) rows * 4, ok);
+        sc.ad_z = f(ka::scratch_floats(1, (int64_t) rows * bk::kHcMult, g_.adapter_rank));
+        if (ok && cudaMallocHost((void**) &sc.h_ad_rows, (size_t) rows * 4) == cudaSuccess)
+            sc.pinned.push_back(sc.h_ad_rows);
+        else
+            ok = false;
+    }
     // an EXL3/STQ pack's decode plan travels in one wide put_words launch (kMaxV8Words words, its rows are ex_rows')
     const size_t v8_plan = (has_v8 || m_.has_stq_layers()) ? (size_t) kMaxV8Words * 4 : 0;
     sc.ex_plan = alloc(std::max(sizeof(WidePut), v8_plan), ok);

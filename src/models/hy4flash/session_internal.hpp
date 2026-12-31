@@ -9,6 +9,7 @@
 // attention kernels take a block per row, and the experts are run per row.
 #pragma once
 
+#include "basalt/adapter/apply.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/conversation_cache.hpp"
@@ -131,6 +132,12 @@ public:
     // the card's wide buffers, its experts asked of the tier once for all its rows.
     int batch_rows() const override { return m_.batch_rows(); }
     bool split_pipeline_draft_on_stage1() const override { return true; }
+    // The adapters (control vectors) served beside this model's weights.
+    uint64_t adapter_id(const std::string& name, bool& known) const override {
+        return adapter::id_of(m_.adapters(), name, known);
+    }
+    bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
+    void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
 
 protected:
     const char* batch_name() const override { return "hy4flash"; }
@@ -537,6 +544,9 @@ private:
     bool hand_off_out(int R, std::string& err);
     bool hand_off_in(int R, int64_t pos0, std::string& err);
     bool hand_off(int R, int64_t pos0, std::string& err);
+    // Control vectors: stage the batch's per-row adapter indices, then project the residual X_ after layer `l`.
+    void stage_adapters(int R, cudaStream_t st);
+    void adapt_layer(int l, int R, cudaStream_t st);
 
     // Backs the conversation's memory on every card for `positions` positions from the card's KV pool: refused, with nothing
     // changed, when a pool is short (grow_failed_). When a card is full (the expert tier holding the rest), the tier gives
@@ -567,6 +577,7 @@ private:
     std::vector<void*>* pin_to_ = &pinned_;
     std::shared_ptr<Scratch> sc_;
     float *X_ = nullptr, *Xn_ = nullptr, *coef_ = nullptr, *hcws_ = nullptr;
+    int adapter_ = adapter::Bank::kBase;   ///< the conversation's adapter (set_adapter)
     float *e_ = nullptr, *cur_ = nullptr, *xn_ = nullptr, *attn_ = nullptr, *attn_raw_ = nullptr, *mlp_ = nullptr, *mlp2_ = nullptr, *fin_ = nullptr;
     float *qa_ = nullptr, *qan_ = nullptr, *q_ = nullptr, *kvraw_ = nullptr, *qabs_ = nullptr, *qcur_ = nullptr, *olat_ = nullptr, *vout_ = nullptr, *gate_ = nullptr;
     float *ik_ = nullptr, *ikn_ = nullptr, *ivt_ = nullptr, *igt_ = nullptr, *iq_ = nullptr, *iw_ = nullptr, *iscore_ = nullptr;

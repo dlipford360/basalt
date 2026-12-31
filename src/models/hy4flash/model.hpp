@@ -10,6 +10,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/ram_table.hpp"
+#include "basalt/adapter/bank.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -19,6 +20,7 @@
 #include "basalt/ngram/ple_reader.hpp"
 #include "models/hy4flash/dfly.hpp"   // DFLY HOOK
 #include "models/hy4flash/pack.hpp"
+#include "models/hy4flash/places.hpp"
 #include "models/hy4flash/vision_encoder.hpp"   // [vision]
 
 #include <array>
@@ -73,6 +75,9 @@ public:
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
+    /// The adapters served beside the weights; null: none.
+    const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
+    adapter::Places places() const { return adapter_places(pack_.geo); }
     /// Device tensor `blk.<layer>.<suffix>` or a global name; null when absent.
     const DevTensor* tensor(const std::string& name) const;
     const DevTensor* tensor(int layer, const char* suffix) const { return tensor("blk." + std::to_string(layer) + "." + suffix); }
@@ -178,6 +183,7 @@ private:
     std::string split_part(size_t card) const override;
 
     Pack pack_;
+    adapter::Bank bank_;
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
     core::LoadPlan* planning_ = nullptr;

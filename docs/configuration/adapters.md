@@ -2,7 +2,7 @@
 
 An adapter changes how a model answers without a second copy of it: a LoRA adapter, or a control vector. The model's weights are
 read once and stay as they are. Each adapter is a small set of numbers beside them, and it gets a model name of its own.
-Qwen3.8-Flash-Next, Qwen4-35B-A3B, Muse Glimmer 1.5, Mistral 5 Nano and DeepSeek 4.1 take adapters.
+Qwen3.8-Flash-Next, Qwen4-35B-A3B, Muse Glimmer 1.5, Mistral 5 Nano, DeepSeek 4.1 and Hy4.1-Flash take adapters.
 
 ```json
 {
@@ -68,6 +68,7 @@ doesn't tell you how well the LoRA transfers. Compare answers on held-out prompt
 | Muse Glimmer 1.5 | The attention projections with their gate, the MLP, the token embedding |
 | Mistral 5 Nano | The attention and DeltaProduct projections, the dense MLP, the shared expert, the routed experts' two latent projections |
 | DeepSeek 4.1 | The attention's latent, query and output projections, the shared expert, the Engram projection |
+| Hy4.1-Flash | Control vectors on the residual stream (all four hyper-connection streams after each layer) |
 
 A control vector changes the residual stream, on every one of them. One with several directions a layer takes `mode` `project`,
 and they must stand at right angles to each other.

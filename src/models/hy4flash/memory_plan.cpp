@@ -38,6 +38,14 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     Hy4Model m;
     m.pack_ = read.pack;
     std::string err;
+    adapter::Cost adapters;
+    if (!req.adapters.empty()) {
+        if (!adapter::cost(m.places(), req.adapters, adapters, err)) {
+            p.why = "--adapter: " + err;
+            return;
+        }
+        m.pack_.geo.adapter_rank = std::max(1, adapters.rank);
+    }
     const Geometry& g = m.pack_.geo;
     m.flags_ = req;
     m.flags_.kv = ask.kv;
@@ -74,6 +82,7 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         const uint64_t past = !t.shape.empty() && prefill::mmq::supported(type) ? prefill::mmq::read_past_bytes(type, (int64_t) t.shape[0]) : 0;
         c.weights += core::cuda_malloc_bytes(bytes + past);
     }
+    c.weights += adapters.dense;
     if (req.draft) {
         uint64_t dfly = 0;
         if (dfly_weight_bytes(m.pack_, dfly, err)) c.weights += dfly;

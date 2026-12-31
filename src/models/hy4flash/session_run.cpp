@@ -1,7 +1,48 @@
 // src/models/hy4flash/session_run.cpp - Session row runs: the join body, run_rows and run_body, the layer ranges and stages, the hand-off, positions and the rope table.
 #include "models/hy4flash/session_internal.hpp"
 
+#include "basalt/adapter/apply.hpp"
+#include "basalt/throw.hpp"
+
+#include <algorithm>
+
 namespace basalt::models::hy4flash {
+
+// A batch window may mix conversations with different adapters; solo windows' rows all share `adapter_`.
+void Session::stage_adapters(int R, cudaStream_t st) {
+    if (!m_.adapters() || bsegs_.empty()) return;
+    int32_t* h = sc_->h_ad_rows;
+    for (int i = 0; i < R; ++i) h[i] = adapter_;
+    for (const Seg& sg : bsegs_)
+        for (int t = 0; t < sg.rows; ++t) h[sg.row0 + t] = sg.s->adapter_;
+    if (cudaMemcpyAsync(sc_->ad_rows, h, (size_t) R * 4, cudaMemcpyHostToDevice, st) != cudaSuccess)
+        basalt::throw_runtime("hy4flash: cannot stage adapter indices");
+}
+
+// X_ is [R][kHcMult][n_embd] FP32 after the layer's second hyper-connection swap: one place per layer, applied to all
+// streams of each row with `div = kHcMult`. Called outside graph capture, on the active card's stream.
+void Session::adapt_layer(int l, int R, cudaStream_t st) {
+    const adapter::Bank* bank = m_.adapters();
+    if (!bank || !bank->touches(residual_place(l))) return;
+    const int dev = m_.card_device(m_.card_of(l));
+    const int E = g_.n_embd;
+    const int64_t rows = (int64_t) R * bk::kHcMult;
+    const int place = residual_place(l);
+    if (bsegs_.empty()) {
+        if (adapter_ < 0) return;
+        const int64_t most = (int64_t) m_.batch_rows() * bk::kHcMult;
+        for (int64_t r = 0; r < rows; r += most) {
+            const int64_t n = std::min(most, rows - r);
+            const adapter::Step s{place, X_ + r * E, E};
+            adapter::chunk(*bank, dev, adapter_, {&s, 1}, X_ + r * E, adapter::Num::F32, adapter::Num::F32, n,
+                           sc_->ad_z, st);
+        }
+    } else {
+        const adapter::Step s{place, X_, E};
+        adapter::window(*bank, dev, {&s, 1}, X_, adapter::Num::F32, adapter::Num::F32, (int) rows,
+                        sc_->ad_rows, sc_->ad_z, st, bk::kHcMult);
+    }
+}
 
 bool Session::join_body(std::string& err) {
     Pending& pd = pend_;
@@ -68,6 +109,7 @@ bool Session::run_rows_impl(const int32_t* tokens, int R, int64_t pos0, int head
 
 bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows, std::string& err) {
     if (tier_) tier_->begin_token(bsegs_.empty() ? std::min(R, kMaxWindow) : R);
+    stage_adapters(R, stream_);
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the rows' first router
     struct Drain {
         Session* s;
@@ -102,7 +144,10 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
             core::progress_at("hy4flash prefill: layer", l, pos0);
             core::progress_beat();
         }
-        if (split_ && l == cut_ && !hand_off(R, pos0, err)) return false;   // the layers from here run on card 1
+        if (split_ && l == cut_) {
+            if (!hand_off(R, pos0, err)) return false;   // the layers from here run on card 1
+            stage_adapters(R, stream_);   // card 1 has its own copy of the scratch
+        }
         ring_ahead(l, R);
         if (!engram(l, pos0, R, tokens, err)) return false;
         if (diag(l) && !g_.swa.empty() && l >= 1) dump("engram_out-" + std::to_string(l), X_, (int64_t) R * 4 * E);
@@ -137,6 +182,7 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
             bk::hc_post(mlp2_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
         }
         std::swap(X_, Xn_);
+        adapt_layer(l, R, stream_);
         if (!m_.diag_dump().empty()) dump("l_out-" + std::to_string(l), X_, (int64_t) R * 4 * E);
         if (prefill_live_ && *prefill_live_ && l + 1 < g_.n_layers)
             (*prefill_live_)(prefill_t0_ + (int) ((int64_t) prefill_n_ * (l + 1) / g_.n_layers));
@@ -174,6 +220,7 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
 // Runs layers [l_lo, l_hi) of a batched decode window on the currently active card (used by both stage 0 and stage 1).
 bool Session::run_layers_range(const int32_t* tokens, int R, int64_t pos0, int l_lo, int l_hi, std::string& err) {
     const int E = g_.n_embd;
+    stage_adapters(R, stream_);
     bk::HcPlainArgs hc;
     hc.n_embd = E;
     hc.rms_eps = g_.rms_eps;
@@ -209,6 +256,7 @@ bool Session::run_layers_range(const int32_t* tokens, int R, int64_t pos0, int l
             bk::hc_post(mlp2_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
         }
         std::swap(X_, Xn_);
+        adapt_layer(l, R, stream_);
     }
     return true;
 }

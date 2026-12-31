@@ -12,6 +12,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
@@ -429,6 +430,10 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "hy4flash: " + err};
+    if (!req.adapters.empty()) {   // read before any weight moves
+        if (!bank_.read(places(), req.adapters, err)) return {model::Status::Error, core::refuse_settings("--adapter: " + err)};
+        pack_.geo.adapter_rank = std::max(1, bank_.max_rank());
+    }
     cudaGetDevice(&device_);
     const Geometry& g = pack_.geo;
     tier_lo_ = {g.n_dense, g.n_dense};
@@ -533,6 +538,11 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     const bool split_ok = split_open(req.gpus, err);
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "hy4flash: " + err};
+    for (int c = 0; adapters() != nullptr && c < cards(); ++c) {
+        const OnDevice here(card_device(c));
+        if (!bank_.upload(err) || !bank_.holds(0, g.n_layers, false, err))
+            return {model::Status::Error, "hy4flash: " + err};
+    }
 
     uint64_t dense = 0;
     for (const auto& [name, t] : pack_.tensors) {

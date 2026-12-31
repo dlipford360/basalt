@@ -358,6 +358,7 @@ bool Session::layer_replayed(int l, int64_t pos0, int R, const bk::HcPlainArgs& 
         }, err))
         return false;
     std::swap(X_, Xn_);
+    adapt_layer(l, R, stream_);
     return true;
 }
 
@@ -415,6 +416,7 @@ bool Session::layer_batched(int l, int64_t pos0, int R, const bk::HcPlainArgs& h
         }, err))
         return false;
     std::swap(X_, Xn_);
+    adapt_layer(l, R, stream_);
     return true;
 }
 

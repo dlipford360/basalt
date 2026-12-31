@@ -27,6 +27,7 @@ struct Geometry {
     std::vector<bool> swa;           ///< per layer: a sliding-window layer
     std::vector<bool> indexed;       ///< per layer: owns an indexer (the sparse layers)
     std::vector<float> clamp_exp;    ///< per layer: the routed experts' SwiGLU limit
+    int adapter_rank = 0;            ///< the highest rank an adapter has at a place; 0: the start has none
     int head_dim() const { return qk_dim; }
 };
 
